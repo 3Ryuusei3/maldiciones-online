@@ -18,6 +18,8 @@ Navegador (React + Vite, src/)                Cloudflare (server/, plan gratuito
 ```
 
 - **Web:** `https://maldiciones.ryuusei3.workers.dev` (la sirve el mismo Worker).
+- **Copia en Vercel:** `https://maldiciones-online.vercel.app` (se despliega sola con cada push). Las salas y la API van al
+  Worker; `/api/auth` pasa por un *rewrite* (`vercel.json`) para que la sesión sea de su propio dominio.
 - **Solo servicios gratuitos** (Cloudflare Workers + Durable Objects de SQLite, Neon).
 
 ## 2. Carpetas
@@ -101,7 +103,12 @@ URLs de depuración: `?demo=N` (partida directa con N jugadores), `&mano=carta,c
 - **Neon Auth** (Better Auth gestionado): correo y contraseña, o Google (credenciales propias de Google Cloud).
   **Invitado:** nombre, color e icono guardados en el navegador.
 - **Todo pasa por nuestro dominio:** el cliente habla con `/api/auth/*` y el Worker lo reenvía a Neon Auth, reescribiendo la
-  cookie de sesión para que sea de este sitio (`proxyAuth`). Así Safari y la app instalada no la bloquean.
+  cookie de sesión para que sea de este sitio y sin `Partitioned` (`proxyAuth`). Así Safari y la app instalada no la bloquean.
+- **La sesión dura (como en Supabase):** el proxy pasa también el token de la sesión en la cabecera `x-sesion` y el
+  cliente guarda una copia en `localStorage` (`maldiciones:sesion`); si el navegador pierde la cookie, el cliente envía
+  la copia y el proxy la repone. Además se recuerda la cuenta (`maldiciones:cuenta`: correo y perfil): al abrir la app
+  se entra al momento y la sesión se comprueba detrás; sin conexión (o con Neon caído) se sigue dentro. Solo se sale
+  si Neon dice que no hay sesión o al cerrar sesión.
 - **Perfil** (nickname único, color, icono) en la tabla `profiles` vía `/api/perfil` (GET/PUT). El servidor comprueba el token
   (JWT) con las claves públicas de Neon (`NEON_AUTH_JWKS_URL`).
 - **Google en la app instalada del iPhone:** Google se abre en Safari, que no comparte sesión con la app. La página a la que

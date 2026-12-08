@@ -1,0 +1,5 @@
+{
+  "rewrites": [
+    { "source": "/api/auth/:path*", "destination": "https://maldiciones.ryuusei3.workers.dev/api/auth/:path*" }
+  ]
+}

@@ -34,12 +34,26 @@ interface Env {
  * no de un dominio ajeno: el navegador no la bloquea (Safari, la app instalada en el móvil…) y la sesión se
  * mantiene al volver a entrar.
  */
+const SESSION_COOKIE = '__Secure-neon-auth.session_token';
+/** Cabecera con la que el cliente envía y recibe su copia de la sesión. */
+const SESSION_HEADER = 'x-sesion';
+
 async function proxyAuth(req: Request, url: URL, env: Env): Promise<Response> {
   const base = (env.NEON_AUTH_JWKS_URL ?? '').replace(/\/\.well-known\/jwks\.json$/, '');
   if (!base) return json({ error: 'Sin Neon Auth.' }, 503);
   const target = base + url.pathname.slice('/api/auth'.length) + url.search;
   const headers = new Headers(req.headers);
   headers.delete('host');
+  // Si llega reenviada por Vercel (vercel.json), sus cabeceras de reenvío llevan su dominio y Neon la rechaza.
+  for (const k of [...headers.keys()]) if (/^(x-forwarded-|forwarded$|x-real-ip$|x-vercel-)/i.test(k)) headers.delete(k);
+  // Copia de la sesión que guarda el cliente (como hace Supabase): si el navegador ha perdido la cookie (app
+  // instalada en el móvil, Safari…), se pone aquí y la sesión sigue.
+  const saved = headers.get(SESSION_HEADER);
+  headers.delete(SESSION_HEADER);
+  const cookie = headers.get('cookie') ?? '';
+  if (saved && /^[\w.%+/=-]{1,1000}$/.test(saved) && !cookie.includes(`${SESSION_COOKIE}=`)) {
+    headers.set('cookie', [cookie, `${SESSION_COOKIE}=${saved}`].filter(Boolean).join('; '));
+  }
   const res = await fetch(target, {
     method: req.method,
     headers,
@@ -49,9 +63,16 @@ async function proxyAuth(req: Request, url: URL, env: Env): Promise<Response> {
   const out = new Headers(res.headers);
   out.delete('set-cookie');
   for (const c of (res.headers as unknown as { getSetCookie(): string[] }).getSetCookie()) {
-    // La cookie pasa a ser de este dominio y de la ruta del proxy.
-    const parts = c.split(';').map((x: string) => x.trim()).filter((x: string) => !/^(domain|path|samesite)=/i.test(x));
+    // La cookie pasa a ser de este dominio y de la ruta del proxy. Sin `Partitioned`: aquí no hace falta y
+    // algunos navegadores móviles la tratan peor.
+    const parts = c.split(';').map((x: string) => x.trim()).filter((x: string) => !/^(domain|path|samesite)=|^partitioned$/i.test(x));
     out.append('set-cookie', [...parts, 'Path=/api/auth', 'SameSite=Lax'].join('; '));
+    // La sesión nueva (o su borrado) se le pasa también al cliente para que guarde su copia.
+    const [name, ...v] = parts[0].split('=');
+    if (name === SESSION_COOKIE) {
+      const gone = /^max-age=0$/i.test(parts.find((x) => /^max-age=/i.test(x)) ?? '') || !v.join('=');
+      out.set(SESSION_HEADER, gone ? '-' : v.join('='));
+    }
   }
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers: out });
 }

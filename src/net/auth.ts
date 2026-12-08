@@ -14,11 +14,53 @@ const NEON_AUTH_URL = 'https://ep-sweet-bread-babz5160.neonauth.c-8.eu-central-1
 // (Misma regla que en client.ts para saber dónde está el servidor; aquí sin importarlo para no depender del orden de carga.)
 const isLocal = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
 const apiBase = ((import.meta.env.VITE_API as string | undefined) ?? (import.meta.env.PROD && !isLocal ? 'https://maldiciones.ryuusei3.workers.dev' : '')).replace(/\/$/, '');
-const viaServer = new URL(`${apiBase}/api/auth`, location.href);
+// En Vercel, /api/auth también va a nuestro servidor (rewrite en vercel.json): la sesión es de su propio dominio.
+const onVercel = location.hostname.endsWith('.vercel.app');
+const viaServer = new URL(`${onVercel ? '' : apiBase}/api/auth`, location.href);
 const AUTH_URL = (import.meta.env.VITE_NEON_AUTH_URL as string | undefined) ?? (viaServer.origin === location.origin ? viaServer.href : NEON_AUTH_URL);
+
+/**
+ * Copia de la sesión en el navegador (como Supabase, que la guarda en localStorage). La cookie a veces se pierde en
+ * el móvil (app instalada, Safari); con esta copia, nuestro servidor la repone y no hay que volver a entrar.
+ * Solo cuando Neon Auth va a través de nuestro servidor (/api/auth).
+ */
+const SESSION_KEY = 'maldiciones:sesion';
+const SESSION_HEADER = 'x-sesion';
+if (AUTH_URL === viaServer.href) {
+  const base = globalThis.fetch.bind(globalThis);
+  globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (!url.startsWith(AUTH_URL)) return base(input, init);
+    const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+    try {
+      const saved = localStorage.getItem(SESSION_KEY);
+      if (saved) headers.set(SESSION_HEADER, saved);
+    } catch { /* sin almacenamiento */ }
+    const res = await base(input, { ...init, headers });
+    const got = res.headers.get(SESSION_HEADER);
+    try {
+      if (got === '-') localStorage.removeItem(SESSION_KEY);
+      else if (got) localStorage.setItem(SESSION_KEY, got);
+    } catch { /* nada */ }
+    return res;
+  };
+}
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const auth = createAuthClient(AUTH_URL) as any;
+
+/** Última cuenta con la que se entró (para entrar al momento al abrir la app, y seguir dentro sin conexión). */
+const ACCOUNT_KEY = 'maldiciones:cuenta';
+interface Cached { email?: string; suggested?: string; profile: Profile | null }
+function cachedAccount(): Cached | null {
+  try { return JSON.parse(localStorage.getItem(ACCOUNT_KEY) ?? 'null') as Cached | null; } catch { return null; }
+}
+function cacheAccount(a: Cached | null) {
+  try {
+    if (a) localStorage.setItem(ACCOUNT_KEY, JSON.stringify(a));
+    else { localStorage.removeItem(ACCOUNT_KEY); localStorage.removeItem(SESSION_KEY); }
+  } catch { /* nada */ }
+}
 
 export interface Profile { nickname: string; color: number; icon: string }
 export interface Account {
@@ -62,7 +104,13 @@ export function saveGuest(p: Profile) {
 const GUEST_KEY = 'maldiciones:modo';
 let state: Account = { status: 'loading' };
 const subs = new Set<() => void>();
-const set = (s: Account) => { state = s; subs.forEach((f) => f()); };
+const set = (s: Account) => {
+  state = s;
+  // La cuenta con perfil se recuerda; al salir (out / invitado) se olvida. Mientras carga, no se toca.
+  if (s.status === 'in' && s.profile !== undefined) cacheAccount({ email: s.email, suggested: s.suggested, profile: s.profile });
+  else if (s.status === 'out' || s.status === 'guest') cacheAccount(null);
+  subs.forEach((f) => f());
+};
 
 export const useAccount = () => useSyncExternalStore((f) => { subs.add(f); return () => subs.delete(f); }, () => state);
 export const account = () => state;
@@ -109,16 +157,25 @@ const errText = (e: unknown, fallback: string) => {
 /** Comprueba la sesión al cargar la página (también al volver de iniciar sesión con Google). */
 export async function initAccount() {
   if (await handoffFromSafari()) return;
+  // Con una cuenta recordada se entra al momento; la sesión se comprueba detrás.
+  const cached = cachedAccount();
+  if (cached && state.status === 'loading') set({ status: 'in', email: cached.email, suggested: cached.suggested, profile: cached.profile });
+  let unsure = false;
   try {
     const r = await auth.getSession();
     const user = r?.data?.user;
     if (user) {
-      set({ status: 'in', email: user.email, suggested: user.name, profile: undefined });
+      const known = cached && cached.email === user.email ? cached.profile : undefined;
+      set({ status: 'in', email: user.email, suggested: user.name, profile: known });
       const p = await api('/api/perfil');
-      set({ status: 'in', email: user.email, suggested: user.name, profile: p.ok ? (p.data.profile as Profile | null) : null });
+      if (p.ok) set({ status: 'in', email: user.email, suggested: user.name, profile: p.data.profile as Profile | null });
+      else if (known === undefined) set({ status: 'in', email: user.email, suggested: user.name, profile: null });
       return;
     }
-  } catch { /* sin conexión con Neon Auth: se sigue como invitado o sin sesión */ }
+    // Error del servidor o sin conexión: no se sabe si la sesión sigue (no es lo mismo que «no hay sesión»).
+    unsure = !!r?.error && !(r.error.status >= 400 && r.error.status < 500);
+  } catch { unsure = true; }
+  if (unsure && cached) { set({ status: 'in', email: cached.email, suggested: cached.suggested, profile: cached.profile }); return; }
   let guest = false;
   try { guest = localStorage.getItem(GUEST_KEY) === 'invitado'; } catch { /* nada */ }
   set(guest ? { status: 'guest', guest: storedGuest() } : { status: 'out' });
